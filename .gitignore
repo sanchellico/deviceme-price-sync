@@ -1,0 +1,14 @@
+.env
+.env.*
+secrets/
+*.session
+state/
+venv/
+.venv/
+__pycache__/
+*.pyc
+*.bak*
+.DS_Store
+*_payload.json
+*_sample.json
+product-*.png
