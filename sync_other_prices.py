@@ -519,8 +519,7 @@ def format_mac_create_item(item: dict, donors: dict[str, dict] | None = None) ->
         "sku": mac_sku_from_key(key),
         "price": price,
         "short_description": (
-            f"{name}. Актуальная цена {price_fmt} ₽. "
-            "Оригинал Apple, гарантия, доставка по РФ. "
+            f"{name}. Оригинал Apple, гарантия, доставка по РФ. "
             "Цена указана при оплате наличными."
         ),
         "description": MAC_DESC[section],

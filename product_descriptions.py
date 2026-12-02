@@ -61,7 +61,7 @@ def extract_model_name(wp_name: str) -> str:
     name = re.sub(
         r"\s+(Desert Titanium|Black Titanium|Natural Titanium|White Titanium|"
         r"Cosmic Orange|Deep Blue|Sky Mist Blue|Mist Blue|Space Black|"
-        r"Midnight|Starlight|"
+        r"Midnight|Starlight|Burgundy|"
         r"Black|White|Blue|Green|Pink|Yellow|Purple|Orange|Silver|Gold|Gray|Grey|"
         r"Natural|Desert|Ultramarine|Teal|Lavender|Red)\b.*$",
         "",
@@ -81,7 +81,7 @@ def parse_variant_fields(wp_name: str) -> dict[str, str]:
     for pattern in (
         r"\b(Desert Titanium|Black Titanium|Natural Titanium|White Titanium)\b",
         r"\b(Sky Mist Blue|Cosmic Orange|Deep Blue|Mist Blue|Space Black)\b",
-        r"\b(Midnight|Starlight)\b",
+        r"\b(Midnight|Starlight|Burgundy)\b",
         r"\b(Black|White|Blue|Green|Pink|Yellow|Purple|Orange|Silver|Gold|Gray|Ultramarine|Teal|Lavender|Red)\b",
     ):
         found = re.search(pattern, wp_name, re.I)

@@ -3,9 +3,9 @@
 Sync stock from Telegram channel «Nikita’s Apple» → WooCommerce (deviceme.ru).
 
 - Parse latest «Наличие» post (qty + model + price).
-- If a card is missing on the site → create it (sku nikita-*).
+- If a card is missing on the site → create it (sku kind-key, no vendor prefix).
 - Matched existing cards → restock (instock).
-- Nikita-owned cards (sku nikita-*) absent from today's list → qty 0 / outofstock.
+- Sync-owned cards (state file) absent from today's list → qty 0 / outofstock.
 
 Wholesale Nikita price → site via channel_to_site_price (+4%, round up 100).
 """
@@ -26,8 +26,14 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
-from channel_sync_common import apply_product_sync  # noqa: E402
+from channel_sync_common import apply_product_sync, get_wp_products  # noqa: E402
+from iphone_catalog_backfill import (  # noqa: E402
+    attach_create_item_images,
+    build_iphone_image_donors,
+    enrich_iphone_catalog_payload,
+)
 from iphone_matching import infer_channel_sim, iphone_match_key  # noqa: E402
+from product_descriptions import build_attributes  # noqa: E402
 from tg_proxy import telethon_proxy  # noqa: E402
 from telethon import TelegramClient  # noqa: E402
 
@@ -162,8 +168,12 @@ def format_airpods_name(body: str) -> tuple[str, str]:
     # key compatible with sync_other airpods_price_key
     low = t.lower()
     if re.search(r"airpods\s*5", low):
-        key = "5"
-        name = "AirPods 5"
+        if re.search(r"\bwireless\b", low):
+            key = "5wireless"
+            name = "AirPods 5 Wireless"
+        else:
+            key = "5"
+            name = "AirPods 5"
     elif re.search(r"airpods\s*4", low) and "anc" in low:
         key = "4anc"
         name = "AirPods 4 ANC"
@@ -327,7 +337,7 @@ def parse_nikita_text(text: str) -> list[dict]:
     return items
 
 
-async def fetch_nikita_availability() -> str:
+async def fetch_nikita_availability() -> str | None:
     os.environ.setdefault("TG_PROXY", "socks5://127.0.0.1:9050")
     client = TelegramClient(
         SESSION_PATH, API_ID, API_HASH, proxy=telethon_proxy()
@@ -335,7 +345,8 @@ async def fetch_nikita_availability() -> str:
     await client.connect()
     try:
         if not await client.is_user_authorized():
-            raise SystemExit("Telethon session not authorized")
+            log.error("Nikita sync: Telethon session not authorized")
+            return None
         entity = await client.get_entity(NIKITA_APPLE_ID)
         async for msg in client.iter_messages(entity, limit=20):
             text = msg.message or ""
@@ -347,7 +358,8 @@ async def fetch_nikita_availability() -> str:
                     len(text),
                 )
                 return text
-        raise SystemExit("No Nikita availability post found")
+        log.warning("Nikita sync: no availability post in last 20 messages (skipped)")
+        return None
     finally:
         await client.disconnect()
 
@@ -434,7 +446,7 @@ def product_key(kind: str, name: str) -> str:
 
 def make_sku(kind: str, key: str) -> str:
     clean = re.sub(r"[^a-z0-9]+", "-", f"{kind}-{key}".lower()).strip("-")
-    sku = f"nikita-{clean}"
+    sku = clean
     if len(sku) > 58:
         suffix = hashlib.md5(key.encode()).hexdigest()[:6]
         sku = f"{sku[:50]}-{suffix}"
@@ -466,7 +478,7 @@ def save_owned_ids(ids: set[int]) -> None:
     )
 
 
-def build_plans(items: list[dict]) -> tuple[dict[int, dict], set[int]]:
+def build_plans(items: list[dict], tag: str = "nikita") -> tuple[dict[int, dict], set[int]]:
     """Return payloads by category_id and set of matched WP ids (any source)."""
     by_kind: dict[str, list[dict]] = {}
     for it in items:
@@ -497,6 +509,9 @@ def build_plans(items: list[dict]) -> tuple[dict[int, dict], set[int]]:
         used: set[int] = set()
         updates: list[dict] = []
         create: list[dict] = []
+        iphone_donors: dict[str, dict] = {}
+        if kind == "iphone":
+            iphone_donors = build_iphone_image_donors(wp_products)
 
         def soft_iphone_cands(match_key: str) -> list[dict]:
             """Same model, any/empty sim — avoid duplicate iPhone cards."""
@@ -520,10 +535,10 @@ def build_plans(items: list[dict]) -> tuple[dict[int, dict], set[int]]:
             if not cands:
                 cands = soft_iphone_cands(key)
             if cands:
-                # Prefer already nikita-owned, else oldest id
+                # Prefer sync-owned card, else oldest id
                 cands.sort(
                     key=lambda p: (
-                        0 if (p.get("sku") or "").startswith("nikita-") else 1,
+                        0 if p["id"] in owned else 1,
                         p["id"],
                     )
                 )
@@ -532,7 +547,7 @@ def build_plans(items: list[dict]) -> tuple[dict[int, dict], set[int]]:
                 matched_ids.add(wp["id"])
                 upd: dict = {"id": wp["id"]}
                 changed = False
-                is_owned = (wp.get("sku") or "").startswith("nikita-") or wp["id"] in owned
+                is_owned = wp["id"] in owned
                 if is_owned:
                     newly_owned.add(wp["id"])
                     if int(wp.get("price") or 0) != it["price"]:
@@ -547,7 +562,15 @@ def build_plans(items: list[dict]) -> tuple[dict[int, dict], set[int]]:
                         upd["stock_status"] = "instock"
                         changed = True
                 else:
-                    # Existing Dest card: only restock if OOS
+                    new_price = int(it.get("price") or 0)
+                    old_price = int(wp.get("price") or 0)
+                    if (
+                        tag == "spb"
+                        and new_price > 0
+                        and (old_price <= 0 or new_price < old_price)
+                    ):
+                        upd["price"] = new_price
+                        changed = True
                     if wp.get("stock_status") != "instock":
                         upd["stock_status"] = "instock"
                         changed = True
@@ -562,9 +585,7 @@ def build_plans(items: list[dict]) -> tuple[dict[int, dict], set[int]]:
                     "sku": make_sku(kind, it["raw_key"]),
                     "price": it["price"],
                     "short_description": (
-                        f"{it['name']}. Актуальная цена "
-                        f"{it['price']:,}".replace(",", ".")
-                        + " ₽. Оригинал Apple, гарантия, доставка по РФ."
+                        f"{it['name']}. Оригинал Apple, гарантия, доставка по РФ."
                     ),
                     "description": GENERIC_DESC,
                     "stock_status": "instock",
@@ -573,14 +594,17 @@ def build_plans(items: list[dict]) -> tuple[dict[int, dict], set[int]]:
                     "match_key": key,
                 }
             )
+            if kind == "iphone":
+                row = create[-1]
+                row["attributes"] = build_attributes(row["name"], {})
+                attach_create_item_images(row, iphone_donors)
 
-        # OOS nikita-owned products of this category missing today
+        # OOS sync-owned products of this category missing today
         outofstock: list[int] = []
         today_keys = set(catalog.keys())
         for p in wp_products:
-            sku = p.get("sku") or ""
             pid = p["id"]
-            if not (sku.startswith("nikita-") or pid in owned):
+            if pid not in owned:
                 continue
             pkey = product_key(kind, p.get("name") or "")
             if pkey in today_keys:
@@ -590,7 +614,7 @@ def build_plans(items: list[dict]) -> tuple[dict[int, dict], set[int]]:
                 newly_owned.discard(pid)
                 continue
             outofstock.append(pid)
-            log.info("OOS nikita-owned #%s %s", pid, (p.get("name") or "")[:70])
+            log.info("OOS sync-owned #%s %s", pid, (p.get("name") or "")[:70])
 
         payloads[cat_id] = {
             "category_id": cat_id,
@@ -613,7 +637,7 @@ def build_plans(items: list[dict]) -> tuple[dict[int, dict], set[int]]:
     return payloads, newly_owned
 
 
-def apply_payloads(payloads: dict[int, dict], dry_run: bool) -> dict:
+def apply_payloads(payloads: dict[int, dict], dry_run: bool, tag: str = "nikita") -> dict:
     summary = {"created": 0, "updated": 0, "outofstock": 0, "created_ids": [], "errors": []}
     for cat_id, payload in payloads.items():
         if not (
@@ -630,7 +654,7 @@ def apply_payloads(payloads: dict[int, dict], dry_run: bool) -> dict:
             summary["updated"] += len(payload.get("update") or [])
             summary["outofstock"] += len(payload.get("outofstock") or [])
             continue
-        result = apply_product_sync(payload, dry_run=False, tag="nikita")
+        result = apply_product_sync(payload, dry_run=False, tag=tag)
         summary["created"] += int(result.get("created") or 0)
         summary["updated"] += int(result.get("updated") or 0)
         summary["outofstock"] += int(result.get("outofstock") or 0)
@@ -700,6 +724,8 @@ def patch_wp_apply_for_qty() -> None:
 def run(dry_run: bool) -> dict:
     patch_wp_apply_for_qty()
     text = asyncio.run(fetch_nikita_availability())
+    if not text:
+        return {"skipped": True, "created": 0, "updated": 0, "outofstock": 0, "errors": []}
     items = parse_nikita_text(text)
     log.info("Parsed Nikita lines: %d", len(items))
     for it in items:
@@ -713,6 +739,17 @@ def run(dry_run: bool) -> dict:
         )
 
     payloads, owned = build_plans(items)
+    try:
+        wp_iphone = get_wp_products("wp_products_iphone.php")
+        iphone_payload = payloads.get(CAT_IPHONE)
+        if iphone_payload:
+            stats = enrich_iphone_catalog_payload(
+                iphone_payload, wp_iphone, only_iphone18=True
+            )
+            log.info("iPhone 18 Pro catalog backfill: %s", stats)
+    except Exception as e:
+        log.warning("iPhone catalog backfill: %s", e)
+
     result = apply_payloads(payloads, dry_run=dry_run)
 
     if not dry_run:

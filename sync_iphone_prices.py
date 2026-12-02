@@ -33,7 +33,9 @@ from channel_posts import (
     MSG_IPHONE_IDS,
 )
 from channel_sync_common import fetch_channel_message_text, load_bot_token, tg_api
+from iphone_catalog_backfill import enrich_iphone_catalog_payload
 from iphone_matching import infer_channel_sim, iphone_match_key, sim_priority
+from product_descriptions import build_attributes
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("sync_iphone")
@@ -350,20 +352,19 @@ def build_sync_plan(catalog: dict[str, dict], wp_products: list[dict]) -> dict:
             continue
         price = int(item["price"])
         name = item["name"]
-        create.append(
-            {
-                "name": name,
-                "sku": make_create_sku(key),
-                "price": price,
-                "short_description": (
-                    f"{name}. Актуальная цена {price:,}".replace(",", ".")
-                    + " ₽. Оригинал Apple, гарантия, доставка по РФ."
-                ),
-                "description": IPHONE18_DESC,
-                "stock_status": "instock",
-                "match_key": key,
-            }
-        )
+        row = {
+            "name": name,
+            "sku": make_create_sku(key),
+            "price": price,
+            "short_description": (
+                f"{name}. Оригинал Apple, гарантия, доставка по РФ."
+            ),
+            "description": IPHONE18_DESC,
+            "stock_status": "instock",
+            "match_key": key,
+            "attributes": build_attributes(name, {}),
+        }
+        create.append(row)
 
     # Site cards without a matching line in Telegram price channel → out of stock.
     outofstock: list[int] = []
@@ -458,6 +459,14 @@ def run(dry_run: bool) -> dict:
     wp_products = get_wp_iphone_products()
     payload = build_sync_plan(catalog, wp_products)
 
+    try:
+        stats = enrich_iphone_catalog_payload(
+            payload, wp_products, only_iphone18=True
+        )
+        log.info("iPhone 18 Pro catalog backfill: %s", stats)
+    except Exception as e:
+        log.warning("iPhone catalog backfill: %s", e)
+
     # Attach subcategory / attributes for newly created iPhone 18 products
     if payload.get("create"):
         sys.path.insert(0, "/root/price_bot")
@@ -492,11 +501,14 @@ def run(dry_run: bool) -> dict:
     for row in (payload.get("create") or [])[:20]:
         log.info("  NEW %s | %s", row.get("name", "")[:60], row.get("price"))
     for row in payload["update"][:20]:
-        log.info("  UPD #%s -> %s", row["id"], row["price"])
+        if "price" in row:
+            log.info("  UPD #%s -> %s", row["id"], row["price"])
+        else:
+            log.info("  UPD #%s fields=%s", row["id"], list(row.keys()))
 
     # Highlight Orange eSIM #12 if present
     for row in payload["update"]:
-        if row["id"] == 12:
+        if row["id"] == 12 and "price" in row:
             log.info("Orange eSIM #12 will become %s", row["price"])
 
     result = apply_sync(payload, dry_run=dry_run)

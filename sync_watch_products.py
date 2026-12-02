@@ -18,6 +18,8 @@ import tempfile
 
 sys.path.insert(0, "/root/price_bot")
 
+from channel_posts import USE_BIGBAG, empty_bigbag_messages as _empty_msgs
+
 from merge_aw_ap import (
     AMT_ID,
     API_HASH,
@@ -167,8 +169,7 @@ def make_sku(dedup_key: str) -> str:
 
 
 def short_description(name: str, price: int) -> str:
-    price_fmt = f"{price:,}".replace(",", ".")
-    return f"{name}. Актуальная цена {price_fmt} ₽. Оригинал Apple, гарантия, доставка по РФ."
+    return f"{name}. Оригинал Apple, гарантия, доставка по РФ."
 
 
 def detect_section(name: str, dedup_key: str) -> str:
@@ -186,7 +187,7 @@ def is_managed_watch(name: str) -> bool:
         return False
     return bool(
         re.search(
-            r"\b(ultra|series|se\s*[23]?|se2|se3|s[89]|s10|s11)\b",
+            r"\b(ultra|series|se\s*[23]?|se2|se3|s[89]|s10|s11|s12)\b",
             low,
         )
     )
@@ -197,7 +198,7 @@ async def fetch_watch_catalog():
     await client.connect()
 
     bb_aw = ""
-    async for msg in client.iter_messages(BIGBAG_ID, limit=30):
+    async for msg in (client.iter_messages(BIGBAG_ID, limit=40) if USE_BIGBAG else _empty_msgs()):
         txt = msg.text or ""
         if "Apple Watch" in txt:
             bb_aw = txt

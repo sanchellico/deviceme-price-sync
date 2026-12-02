@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 from pathlib import Path
 
@@ -20,11 +21,42 @@ SESSION_PATH = os.environ.get(
 )
 
 
+def _login_meta_path() -> Path:
+    return Path(f"{SESSION_PATH}.login.json")
+
+
+def _save_login_meta(phone: str, phone_code_hash: str) -> None:
+    _login_meta_path().write_text(
+        json.dumps({"phone": phone, "phone_code_hash": phone_code_hash}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
+def _load_login_meta(phone: str) -> str:
+    path = _login_meta_path()
+    if not path.exists():
+        raise SystemExit(
+            "No pending login. Run send-code first (phone_code_hash not saved)."
+        )
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if data.get("phone") != phone:
+        raise SystemExit("Phone mismatch. Run send-code again for this number.")
+    h = data.get("phone_code_hash") or ""
+    if not h:
+        raise SystemExit("Empty phone_code_hash. Run send-code again.")
+    return h
+
+
 async def send_code(phone: str) -> None:
     Path(SESSION_PATH).parent.mkdir(parents=True, exist_ok=True)
     client = TelegramClient(SESSION_PATH, API_ID, API_HASH, proxy=telethon_proxy())
     await client.connect()
-    await client.send_code_request(phone)
+    # force_sms after first app-only attempts; user may not see in-app code.
+    try:
+        sent = await client.send_code_request(phone, force_sms=True)
+    except TypeError:
+        sent = await client.send_code_request(phone)
+    _save_login_meta(phone, sent.phone_code_hash)
     await client.disconnect()
     print(f"Code sent to {phone}. Then run:")
     print(f"  python3 tg_auth.py sign-in --phone {phone} --code <CODE>")
@@ -33,14 +65,18 @@ async def send_code(phone: str) -> None:
 async def sign_in(phone: str, code: str, password: str | None) -> None:
     client = TelegramClient(SESSION_PATH, API_ID, API_HASH, proxy=telethon_proxy())
     await client.connect()
+    phone_code_hash = _load_login_meta(phone)
     try:
-        await client.sign_in(phone=phone, code=code)
+        await client.sign_in(phone=phone, code=code, phone_code_hash=phone_code_hash)
     except SessionPasswordNeededError:
         if not password:
             raise SystemExit("2FA enabled. Pass --password")
         await client.sign_in(password=password)
     me = await client.get_me()
     await client.disconnect()
+    meta = _login_meta_path()
+    if meta.exists():
+        meta.unlink()
     print(f"OK: {me.first_name} (@{me.username}) session -> {SESSION_PATH}")
 
 
